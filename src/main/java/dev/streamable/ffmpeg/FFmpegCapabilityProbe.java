@@ -40,6 +40,7 @@ public final class FFmpegCapabilityProbe {
     private final Map<VideoEncoder, Result> cache = new EnumMap<>(VideoEncoder.class);
     private volatile List<String> listedEncoders;
     private volatile CompletableFuture<Void> probeJob;
+    private Boolean hybridMovieRecording;
 
     public FFmpegCapabilityProbe(FFmpegManager ffmpeg) {
         this.ffmpeg = ffmpeg;
@@ -49,6 +50,7 @@ public final class FFmpegCapabilityProbe {
     public synchronized void invalidate() {
         cache.clear();
         listedEncoders = null;
+        hybridMovieRecording = null;
         probeJob = null;
     }
 
@@ -59,12 +61,24 @@ public final class FFmpegCapabilityProbe {
             return current;
         }
         probeJob = CompletableFuture.runAsync(() -> {
+            supportsHybridMovieRecording();
             for (VideoEncoder encoder : VideoEncoder.values()) {
                 isUsable(encoder);
             }
             StreamAbleLog.FFMPEG.info("Encoder probe complete: {}", summary());
         }, executor);
         return probeJob;
+    }
+
+    /** MP4 and MOV share the same muxer options; older FFmpeg builds omit this flag. */
+    public synchronized boolean supportsHybridMovieRecording() {
+        if (hybridMovieRecording == null) {
+            RunResult result = run(List.of(ffmpeg.executable(), "-hide_banner", "-h", "muxer=mp4"), 3);
+            hybridMovieRecording = result.exitCode == 0 && result.output.lines()
+                    .map(String::stripLeading)
+                    .anyMatch(line -> line.startsWith("hybrid_fragmented "));
+        }
+        return hybridMovieRecording;
     }
 
     /** Whether every encoder has been tested. */
@@ -241,11 +255,15 @@ public final class FFmpegCapabilityProbe {
     }
 
     private static RunResult run(List<String> command) {
+        return run(command, PROBE_TIMEOUT_SECONDS);
+    }
+
+    private static RunResult run(List<String> command, long timeoutSeconds) {
         if (command.getFirst().isEmpty()) {
             return new RunResult(-1, "");
         }
         try {
-            FFmpegProcesses.Result result = FFmpegProcesses.run(command, PROBE_TIMEOUT_SECONDS);
+            FFmpegProcesses.Result result = FFmpegProcesses.run(command, timeoutSeconds);
             return new RunResult(result.exitCode(), result.output());
         } catch (IOException e) {
             return new RunResult(-1, e.getMessage() == null ? "" : e.getMessage());

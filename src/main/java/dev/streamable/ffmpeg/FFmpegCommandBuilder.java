@@ -403,16 +403,41 @@ public final class FFmpegCommandBuilder {
                                                      int sourceWidth,
                                                      int sourceHeight,
                                                      String outputFile) {
+        return buildRecordingCommand(ffmpegExecutable, video, sourceWidth, sourceHeight, outputFile, false);
+    }
+
+    public static List<String> buildRecordingCommand(String ffmpegExecutable,
+                                                     VideoProfile video,
+                                                     int sourceWidth,
+                                                     int sourceHeight,
+                                                     String outputFile,
+                                                     boolean hybridMovieRecording) {
         List<String> args = new ArrayList<>();
         addGlobalArgs(args, ffmpegExecutable, video.encoder());
         args.add("-y");
         addRawVideoInput(args, sourceWidth, sourceHeight, video.fps(), "rgb24");
         addVideoOutputArgs(args, sourceWidth, sourceHeight, video);
         args.add("-an");
-        if (outputFile.toLowerCase(Locale.ROOT).endsWith(".mp4")
-                || outputFile.toLowerCase(Locale.ROOT).endsWith(".mov")) {
+        String output = outputFile.toLowerCase(Locale.ROOT);
+        if (output.endsWith(".mp4") || output.endsWith(".mov")) {
             args.add("-movflags");
-            args.add("+faststart");
+            if (hybridMovieRecording && video.encoder().codec() == VideoEncoder.Codec.H264) {
+                // Keep complete fragments while recording. On a clean stop FFmpeg
+                // converts the capture to an ordinary non-fragmented file.
+                args.add("+hybrid_fragmented+frag_keyframe");
+                args.add("-flush_packets");
+                args.add("1");
+            } else {
+                args.add("+faststart");
+            }
+        } else if (output.endsWith(".mkv")) {
+            // Write finished clusters before Stop, even for low-bitrate clips.
+            // This can preserve an earlier prefix after encoder termination;
+            // flushing FFmpeg's buffer is not a disk durability guarantee.
+            args.add("-cluster_time_limit");
+            args.add("1000");
+            args.add("-flush_packets");
+            args.add("1");
         }
         args.add(outputFile);
         return List.copyOf(args);

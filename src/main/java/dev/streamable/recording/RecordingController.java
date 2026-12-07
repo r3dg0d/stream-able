@@ -19,9 +19,11 @@ import dev.streamable.video.Resolution;
 
 import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.OptionalInt;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.function.Consumer;
@@ -64,6 +66,7 @@ public final class RecordingController {
     private Path directory;
     private Path videoFile;
     private Path finalFile;
+    private Path recoveryDescriptor;
     private VideoProfile activeVideoProfile;
     private AudioProfile activeAudioProfile;
     private int audioDelayMs;
@@ -103,8 +106,9 @@ public final class RecordingController {
         return lastError;
     }
 
-    public Path lastOutputFile() {
-        return finalFile;
+    /** A completed result, never the reserved name of an in-flight recording. */
+    public synchronized Path lastOutputFile() {
+        return state == State.IDLE ? finalFile : null;
     }
 
     public VideoProfile activeVideoProfile() {
@@ -142,7 +146,7 @@ public final class RecordingController {
      * @param output the recording output resolution (already resolved against the canvas)
      * @return {@code null} on success, or a user-facing error message
      */
-    public String start(RecordingSettings settings, Resolution output) {
+    public synchronized String start(RecordingSettings settings, Resolution output) {
         if (state != State.IDLE) {
             return "A recording is already running.";
         }
@@ -178,12 +182,15 @@ public final class RecordingController {
         if (disk.status() == DiskSpaceGuardian.DiskStatus.WARNING) {
             StreamAbleLog.RECORDING.warn(disk.message());
         }
+        Path previousResult = finalFile;
         state = State.STARTING;
+        RecordingFiles files = null;
         try {
             String stamp = LocalDateTime.now().format(FILE_TIMESTAMP);
-            String extension = settings.container.extension;
-            videoFile = directory.resolve("stream-able-" + stamp + "-video." + extension);
-            finalFile = directory.resolve("stream-able-" + stamp + "." + extension);
+            files = RecordingFiles.reserve(directory, stamp, settings.container.extension);
+            videoFile = files.video();
+            finalFile = files.output();
+            recoveryDescriptor = null;
 
             RateControl rateControl = settings.rateControl == null ? RateControl.CONSTANT_QUALITY : settings.rateControl;
             activeVideoProfile = new VideoProfile(encoder, output.width(), output.height(), settings.fps,
@@ -199,18 +206,28 @@ public final class RecordingController {
             stopRequestedByDisk = false;
             nextDiskCheckMillis = 0;
 
+            boolean movieContainer = settings.container == RecordingSettings.Container.MP4
+                    || settings.container == RecordingSettings.Container.MOV;
+            boolean hybridMovieRecording = movieContainer && encoder.codec() == VideoEncoder.Codec.H264
+                    && probe.supportsHybridMovieRecording();
             List<String> command = FFmpegCommandBuilder.buildRecordingCommand(
                     ffmpeg.executable(), activeVideoProfile, output.width(), output.height(),
-                    videoFile.toAbsolutePath().toString());
+                    videoFile.toAbsolutePath().toString(), hybridMovieRecording);
             process = new FFmpegProcess(command, 120);
-            process.setOnUnexpectedExit(() -> {
-                lastError = "The recording encoder stopped unexpectedly: " + process.lastError();
-                StreamAbleLog.RECORDING.warn(lastError);
-            });
             process.start();
             videoStartNanos = 0;   // set by the first frame actually captured
 
-            startAudioCapture(settings, stamp);
+            startAudioCapture(settings, files);
+            if (programWriter != null) {
+                try {
+                    recoveryDescriptor = files.publishRecoveryDescriptor(settings.container.extension,
+                            microphoneWriter != null);
+                } catch (IOException | RuntimeException error) {
+                    // Filesystems without hard links can still keep ordinary
+                    // sidecars and use the explicit-file recovery workflow.
+                    StreamAbleLog.RECORDING.warn("Could not write recording recovery descriptor", error);
+                }
+            }
 
             startedAtMillis = System.currentTimeMillis();
             pausedTotalMillis = 0;
@@ -222,22 +239,33 @@ public final class RecordingController {
         } catch (IOException | RuntimeException e) {
             lastError = "Could not start recording: " + e.getMessage();
             StreamAbleLog.RECORDING.error("Failed to start recording", e);
+            finalFile = previousResult;
             cleanupAfterFailure();
+            if (files != null) {
+                try {
+                    files.discardEmptyVideo();
+                    if (!Files.exists(files.video())) {
+                        removeRecoveryDescriptor();
+                    }
+                } catch (IOException cleanupError) {
+                    StreamAbleLog.RECORDING.debug("Error removing an empty recording reservation", cleanupError);
+                }
+            }
             return lastError;
         }
     }
 
-    private void startAudioCapture(RecordingSettings settings, String stamp) {
+    private void startAudioCapture(RecordingSettings settings, RecordingFiles files) {
         if (!settings.captureGameAudio && !settings.captureMicrophone && !settings.captureVoiceChat) {
             return;
         }
         try {
-            programWriter = new WavFileWriter(directory.resolve("stream-able-" + stamp + "-audio.wav"),
+            programWriter = new WavFileWriter(files.programAudio(),
                     AudioMixer.SAMPLE_RATE, AudioMixer.CHANNELS, 16);
             programSink = pcm -> writeAudio(programWriter, pcm, true);
             mixer.addSink(programSink);
             if (settings.separateAudioTracks && settings.captureMicrophone) {
-                microphoneWriter = new WavFileWriter(directory.resolve("stream-able-" + stamp + "-mic.wav"),
+                microphoneWriter = new WavFileWriter(files.microphoneAudio(),
                         AudioMixer.SAMPLE_RATE, AudioMixer.CHANNELS, 16);
                 microphoneSink = pcm -> writeAudio(microphoneWriter, pcm, false);
                 mixer.addBusSink(dev.streamable.audio.AudioBus.Kind.MICROPHONE, microphoneSink);
@@ -251,7 +279,10 @@ public final class RecordingController {
 
     /** Runs on the mixer clock thread. The first write stamps the track's start time. */
     private void writeAudio(WavFileWriter writer, byte[] pcm, boolean program) {
-        if (writer == null || state == State.PAUSED) {
+        State captureState = state;
+        // Encoder drain can take time after Stop. Keep the stored WAV frozen
+        // while that happens, even if another output still needs the mixer.
+        if (writer == null || (captureState != State.STARTING && captureState != State.RECORDING)) {
             return;
         }
         long now = System.nanoTime();
@@ -286,14 +317,14 @@ public final class RecordingController {
         }
     }
 
-    public void pause() {
+    public synchronized void pause() {
         if (state == State.RECORDING) {
-            state = State.PAUSED;
             pausedAtMillis = System.currentTimeMillis();
+            state = State.PAUSED;
         }
     }
 
-    public void resume() {
+    public synchronized void resume() {
         if (state == State.PAUSED) {
             pausedTotalMillis += System.currentTimeMillis() - pausedAtMillis;
             state = State.RECORDING;
@@ -301,12 +332,25 @@ public final class RecordingController {
     }
 
     /**
-     * Client-tick housekeeping: file-size and disk-space limits.
+     * Client-tick housekeeping: encoder health, file-size and disk-space limits.
      *
-     * @return {@code true} when the caller should stop the recording (size or disk)
+     * @return {@code true} when the caller should stop the recording through the runtime
      */
-    public boolean tick() {
-        if (state != State.RECORDING) {
+    public synchronized boolean tick() {
+        if (!isActive()) {
+            return false;
+        }
+        FFmpegProcess current = process;
+        if (current != null && !current.isAlive()) {
+            // Keep teardown on the client tick: stopping also detaches the video
+            // output and updates the shared mixer, which the stderr thread cannot do.
+            String detail = current.lastError();
+            lastError = "The recording encoder stopped unexpectedly."
+                    + (detail.isBlank() ? "" : " " + detail);
+            StreamAbleLog.RECORDING.warn(lastError);
+            return true;
+        }
+        if (state == State.PAUSED) {
             return false;
         }
         if (maxFileSizeBytes > 0 && autoStopAtMaxSize
@@ -333,19 +377,50 @@ public final class RecordingController {
      * Stops recording and muxes the audio in.
      *
      * @return the final file, or {@code null} if nothing usable was produced
+     *         or another caller is still finalizing the recording
      */
     public Path stop() {
-        if (state == State.IDLE || state == State.STOPPING) {
-            return finalFile;
+        // Claim this session once. Do not hold the monitor during encoder drain
+        // or mux; a duplicate stop or attempted restart can be rejected promptly.
+        synchronized (this) {
+            if (state == State.IDLE) {
+                return finalFile;
+            }
+            if (state == State.STOPPING) {
+                return null;
+            }
+            state = State.STOPPING;
         }
-        state = State.STOPPING;
         try {
             if (process != null) {
                 process.stop();
             }
             List<WavFileWriter> writers = detachAudio();
-            for (WavFileWriter writer : writers) {
-                writer.close();
+            closeAudioWriters(writers);
+            if (Files.size(videoFile) == 0) {
+                Files.deleteIfExists(videoFile);
+                removeRecoveryDescriptor();
+                for (WavFileWriter writer : writers) {
+                    if (writer.isEmpty()) {
+                        Files.deleteIfExists(writer.path());
+                    }
+                }
+                finalFile = null;
+                if (lastError.isBlank()) {
+                    lastError = "The recording did not produce a video.";
+                }
+                return null;
+            }
+            // Do not publish or consume potentially salvageable sidecars unless
+            // the source encoder actually confirmed clean finalization.
+            var encoderExit = process == null ? OptionalInt.empty() : process.completedExitCode();
+            if (encoderExit.isEmpty() || encoderExit.getAsInt() != 0) {
+                String status = encoderExit.isPresent() ? " (exit " + encoderExit.getAsInt() + ")" : "";
+                lastError = "The recording encoder did not finish cleanly" + status
+                        + ". Unverified recording files were kept in the recordings folder.";
+                StreamAbleLog.RECORDING.warn(lastError);
+                finalFile = null;
+                return null;
             }
             Path result = muxAudioIfPresent(writers);
             StreamAbleLog.RECORDING.info("Recording finished: {}", result == null ? "no output" : result.getFileName());
@@ -353,12 +428,26 @@ public final class RecordingController {
         } catch (IOException | RuntimeException e) {
             lastError = "Could not finalise the recording: " + e.getMessage();
             StreamAbleLog.RECORDING.error("Failed to finalise recording", e);
-            return videoFile;
+            finalFile = null;
+            return null;
         } finally {
             process = null;
-            state = State.IDLE;
             startedAtMillis = 0;
+            state = State.IDLE;
         }
+    }
+
+    private static void closeAudioWriters(List<WavFileWriter> writers) throws IOException {
+        IOException failure = null;
+        for (WavFileWriter writer : writers) {
+            try {
+                writer.close();
+            } catch (IOException error) {
+                if (failure == null) failure = error;
+                else failure.addSuppressed(error);
+            }
+        }
+        if (failure != null) throw failure;
     }
 
     private List<WavFileWriter> detachAudio() {
@@ -409,33 +498,69 @@ public final class RecordingController {
                     audioOffsetSeconds(videoStartNanos, start, audioDelayMs), program ? "Program" : "Microphone"));
         }
         if (tracks.isEmpty()) {
+            removeRecoveryDescriptor();
             finalFile = videoFile;
             return finalFile;
         }
-        List<String> command = FFmpegCommandBuilder.buildMuxCommand(ffmpeg.executable(),
-                videoFile.toAbsolutePath().toString(), tracks, activeAudioProfile, finalFile.toAbsolutePath().toString());
+        Path destination = finalFile.toAbsolutePath();
+        Path staging = null;
+        Path pending = null;
         try {
+            // Keep unvalidated bytes off the public output path. The extension
+            // is retained so FFmpeg picks the same container as a normal stop.
+            staging = Files.createTempDirectory(destination.getParent(), ".stream-able-mux-");
+            pending = staging.resolve(destination.getFileName());
+            List<String> command = FFmpegCommandBuilder.buildMuxCommand(ffmpeg.executable(),
+                    videoFile.toAbsolutePath().toString(), tracks, activeAudioProfile, pending.toString());
             FFmpegProcesses.Result mux = FFmpegProcesses.run(command, 120);
-            String output = mux.output();
-            if (mux.exitCode() == 0 && Files.exists(finalFile)) {
-                Files.deleteIfExists(videoFile);
-                for (WavFileWriter writer : writers) {
-                    Files.deleteIfExists(writer.path());
-                }
-                return finalFile;
+            if (mux.exitCode() != 0 || !Files.isRegularFile(pending, LinkOption.NOFOLLOW_LINKS)
+                    || Files.size(pending) == 0) {
+                StreamAbleLog.RECORDING.warn("Audio mux failed; keeping the separate files. Output:\n{}",
+                        String.join(System.lineSeparator(), mux.output().lines().limit(20).toList()));
+                return keepSeparateFiles();
             }
-            StreamAbleLog.RECORDING.warn("Audio mux failed; keeping the separate files. Output:\n{}",
-                    String.join(System.lineSeparator(), output.lines().limit(20).toList()));
-            finalFile = videoFile;
+            // A late competing file (including a dangling symlink) must win.
+            // A default rename is not a reliable no-clobber operation.
+            Files.createLink(destination, pending);
+            removeRecoveryDescriptor();
+            deleteMuxArtifact(videoFile);
+            for (WavFileWriter writer : writers) {
+                deleteMuxArtifact(writer.path());
+            }
             return finalFile;
-        } catch (IOException e) {
-            StreamAbleLog.RECORDING.error("Could not run the audio mux", e);
-            finalFile = videoFile;
-            return finalFile;
+        } catch (IOException | UnsupportedOperationException e) {
+            StreamAbleLog.RECORDING.warn("Could not publish recording audio; keeping separate files", e);
+            return keepSeparateFiles();
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            finalFile = videoFile;
-            return finalFile;
+            return keepSeparateFiles();
+        } finally {
+            deleteMuxArtifact(pending);
+            deleteMuxArtifact(staging);
+        }
+    }
+
+    private Path keepSeparateFiles() {
+        lastError = "Could not publish the combined recording. Video and WAV files were kept separately.";
+        finalFile = videoFile;
+        return finalFile;
+    }
+
+    private void removeRecoveryDescriptor() {
+        deleteMuxArtifact(recoveryDescriptor);
+        recoveryDescriptor = null;
+    }
+
+    private static void deleteMuxArtifact(Path path) {
+        if (path == null) {
+            return;
+        }
+        try {
+            Files.deleteIfExists(path);
+        } catch (IOException | SecurityException e) {
+            // Publication (if it happened) is still valid. Never downgrade a
+            // completed recording just because a duplicate cannot be removed.
+            StreamAbleLog.RECORDING.warn("Could not clean up a recording file", e);
         }
     }
 

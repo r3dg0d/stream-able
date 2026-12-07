@@ -17,6 +17,7 @@ import java.nio.file.Path;
 public final class WavFileWriter implements AutoCloseable {
 
     private static final int HEADER_BYTES = 44;
+    private static final long MAX_RIFF_PAYLOAD = 0xffff_ffffL - 36;
 
     private final RandomAccessFile file;
     private final Path path;
@@ -91,20 +92,25 @@ public final class WavFileWriter implements AutoCloseable {
         }
         closed = true;
         try {
-            file.seek(4);
-            writeIntLe((int) Math.min(Integer.MAX_VALUE, 36 + dataBytes));
-            file.seek(40);
-            writeIntLe((int) Math.min(Integer.MAX_VALUE, dataBytes));
+            patchLengths(file, dataBytes);
         } finally {
             file.close();
         }
     }
 
+    static void patchLengths(RandomAccessFile file, long dataBytes) throws IOException {
+        if (dataBytes > MAX_RIFF_PAYLOAD) {
+            // Leave both lengths zero so the recovery tool can read the PCM.
+            throw new IOException("Audio exceeds the RIFF WAV size limit; keep the sidecar for recovery.");
+        }
+        file.seek(4);
+        file.writeInt(Integer.reverseBytes((int) (36 + dataBytes)));
+        file.seek(40);
+        file.writeInt(Integer.reverseBytes((int) dataBytes));
+    }
+
     private void writeIntLe(int value) throws IOException {
-        file.write(value & 0xFF);
-        file.write((value >> 8) & 0xFF);
-        file.write((value >> 16) & 0xFF);
-        file.write((value >> 24) & 0xFF);
+        file.writeInt(Integer.reverseBytes(value));
     }
 
     private void writeShortLe(short value) throws IOException {
