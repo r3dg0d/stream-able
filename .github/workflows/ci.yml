@@ -9,6 +9,7 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 
 concurrency:
@@ -25,6 +26,8 @@ defaults:
 
 jobs:
   version-sync:
+    # The other jobs require this job. Keep private local receipts for a source-only draft review.
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft || !startsWith(github.head_ref, 'review/renaissance-preview-') }}
     name: Version sync
     runs-on: ubuntu-latest
     steps:

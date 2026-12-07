@@ -146,6 +146,43 @@ class FFmpegCommandBuilderTest {
     }
 
     @Test
+    void hybridMovieCaptureFlushesMp4AndMovWithoutChangingFinalMuxFlags() {
+        VideoProfile video = liveProfile().video();
+        for (String extension : List.of("mp4", "mov")) {
+            String capture = "/videos/capture." + extension;
+            List<String> hybrid = FFmpegCommandBuilder.buildRecordingCommand(FFMPEG,
+                    video, 1920, 1080, capture, true);
+            assertEquals("+hybrid_fragmented+frag_keyframe", valueAfter(hybrid, "-movflags"));
+            assertEquals("1", valueAfter(hybrid, "-flush_packets"));
+            List<String> legacy = FFmpegCommandBuilder.buildRecordingCommand(FFMPEG,
+                    video, 1920, 1080, capture, false);
+            assertEquals("+faststart", valueAfter(legacy, "-movflags"));
+            assertFalse(legacy.contains("-flush_packets"));
+            List<String> mux = FFmpegCommandBuilder.buildMuxCommand(FFMPEG, capture, "/a.wav",
+                    AudioProfile.LIVE_DEFAULT, 0, "/videos/final." + extension);
+            assertEquals("+faststart", valueAfter(mux, "-movflags"));
+        }
+    }
+
+    @Test
+    void onlyMatroskaCaptureFlushesShortClustersForRecovery() {
+        VideoProfile video = liveProfile().video();
+        for (String extension : List.of("mp4", "mov", "webm", "MKV")) {
+            String output = "/videos/capture." + extension;
+            List<String> args = FFmpegCommandBuilder.buildRecordingCommand(FFMPEG,
+                    video, 1920, 1080, output);
+            assertEquals(output, args.getLast());
+            if (extension.equals("MKV")) {
+                assertEquals("1000", valueAfter(args, "-cluster_time_limit"));
+                assertEquals("1", valueAfter(args, "-flush_packets"));
+            } else {
+                assertFalse(args.contains("-cluster_time_limit"));
+                assertFalse(args.contains("-flush_packets"));
+            }
+        }
+    }
+
+    @Test
     void muxCommandAppliesMeasuredAudioOffset() {
         List<String> args = FFmpegCommandBuilder.buildMuxCommand(FFMPEG, "/v.mp4", "/a.wav",
                 AudioProfile.LIVE_DEFAULT, -0.125, "/out.mp4");

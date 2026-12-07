@@ -5,6 +5,16 @@ All notable changes to Stream-able. Versions follow [Semantic Versioning](https:
 ## Unreleased
 
 ### Fixed
+- Recording finalization publishes the muxed file only after FFmpeg succeeds.
+  Failed muxes or late filename collisions preserve the video and WAV sidecars.
+- Stopping a local recording now freezes audio capture before the video
+  encoder drains, so finalization time is not added to the audio tail.
+- If the recording encoder exits unexpectedly, the client now stops the
+  recording and detaches its capture path even when paused. An empty failed
+  recording is no longer reported as a saved file.
+- Recordings started within the same second use separate video and audio paths
+  instead of risking overwrite of an existing clip or recovery sidecar.
+
 - Studio "Stop at size" no longer refuses a recording limit above 1,000,000 MB.
   Validation only turns a negative size into 0 (no limit) and keeps any larger
   size, so the field now accepts the same non-negative values.

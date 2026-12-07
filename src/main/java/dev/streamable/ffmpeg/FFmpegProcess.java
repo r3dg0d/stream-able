@@ -9,6 +9,7 @@ import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.OptionalInt;
 import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.List;
@@ -475,6 +476,22 @@ public final class FFmpegProcess implements AutoCloseable {
 
     public int exitCode() {
         return exitCode;
+    }
+
+    /**
+     * Reads the OS process status without depending on the stderr monitor's
+     * scheduling. Empty means no exit could be observed yet.
+     */
+    public OptionalInt completedExitCode() {
+        Process current = process;
+        if (current == null) {
+            return OptionalInt.empty();
+        }
+        try {
+            return OptionalInt.of(current.exitValue());
+        } catch (IllegalThreadStateException stillRunning) {
+            return OptionalInt.empty();
+        }
     }
 
     /** Overflow episodes, not a packet/frame count or a per-destination measurement. */
